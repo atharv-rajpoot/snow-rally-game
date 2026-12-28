@@ -1,0 +1,8 @@
+body{margin:0;overflow:hidden;background:#b9c9d8;font:600 22px "Segoe UI",sans-serif;color:#fff}
+canvas{display:block}
+#hud div{position:fixed;background:#10283fcc;padding:8px 16px;font-variant-numeric:tabular-nums}
+#lap{top:16px;left:16px}
+#time{top:16px;left:50%;transform:translateX(-50%)}
+#pos{top:16px;right:16px}
+#speed{bottom:20px;right:20px;font-size:44px;border-bottom:4px solid #e8432e}
+#msg{position:fixed;top:30%;width:100%;text-align:center;font-size:52px;text-shadow:0 2px 8px #10283f;white-space:pre-line}

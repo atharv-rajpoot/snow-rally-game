@@ -1,0 +1,1032 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Snow Rally: Circuit Rivals</title>
+<style>
+body{margin:0;overflow:hidden;background:#b9c9d8;font:600 22px "Segoe UI",sans-serif;color:#fff}
+canvas{display:block}
+#hud div{position:fixed;background:#10283fcc;padding:8px 16px;font-variant-numeric:tabular-nums}
+#lap{top:16px;left:16px}
+#time{top:16px;left:50%;transform:translateX(-50%)}
+#pos{top:16px;right:16px}
+#speed{bottom:20px;right:20px;font-size:44px;border-bottom:4px solid #e8432e}
+#msg{position:fixed;top:30%;width:100%;text-align:center;font-size:52px;text-shadow:0 2px 8px #10283f;white-space:pre-line}
+#words{position:fixed;left:16px;bottom:16px;background:#10283fcc;padding:8px 14px;font-size:16px}
+#words label{display:block}
+</style>
+</head>
+<body>
+<div id="hud">
+  <div id="lap"></div><div id="time"></div><div id="pos"></div>
+  <div id="speed"></div>
+</div>
+<div id="words"></div>
+<div id="msg" role="status">Loading…</div>
+<script>
+
+// Value noise, 4-octave fbm and the snow ground.
+const hash=(x,z)=>{let h=Math.imul(x,374761393)^Math.imul(z,668265263);h=Math.imul(h^(h>>>13),1274126177);return((h^(h>>>16))>>>0)/4294967295};
+function vnoise(x,z){const i=Math.floor(x),j=Math.floor(z),u=x-i,v=z-j,a=u*u*(3-2*u),b=v*v*(3-2*v),p=hash(i,j),q=hash(i,j+1);
+  const m=p+(hash(i+1,j)-p)*a;return m+(q+(hash(i+1,j+1)-q)*a-m)*b}
+function fbm(x,z){let s=0,a=.5;for(let o=0;o<4;o++){s+=a*vnoise(x,z);x*=2;z*=2;a/=2}return s/.9375}
+const smooth=(a,b,x)=>{const t=Math.min(1,Math.max(0,(x-a)/(b-a)));return t*t*(3-2*t)};
+
+// Normal maps drawn on canvases: height picture first, then slopes, wrapping at the edges.
+const AO={value:1},CARS={value:[]},MAPS={value:1},ROUGH={value:1},LAKE={y:-1.5,w:28,pts:[]},MIRROR={value:1},BANK=[],
+  SSS={uSSS:{value:1},uThin:{value:1},uSun:{value:null},uSunCol:{value:null},uScale:{value:1}};
+const lakeDist=(x,z)=>{let b=1e9;for(const p of LAKE.pts)b=Math.min(b,(p.x-x)**2+(p.z-z)**2);return Math.sqrt(b)};
+// Ground without noise: the road runs gently down onto the ice and up again.
+function bed(x,z,d=lakeDist(x,z)){const w=LAKE.w;return LAKE.y*(1-smooth(w,w+40,d))+.12*smooth(w,w+1.5,d)*(1-smooth(w+6,w+12,d))-(d<w?.15:0)}
+function pnoise(u,v,nx,ny){const x=u*nx,y=v*ny,i=Math.floor(x),j=Math.floor(y),a=smooth(0,1,x-i),b=smooth(0,1,y-j),
+  h=(p,q)=>hash(p%nx,q%ny),m=h(i,j)+(h(i+1,j)-h(i,j))*a;return m+(h(i,j+1)+(h(i+1,j+1)-h(i,j+1))*a-m)*b}
+function canvasTexture(w,h,pixel){const c=document.createElement('canvas');c.width=w;c.height=h;
+  const g=c.getContext('2d'),img=g.createImageData(w,h);
+  for(let y=0,k=0;y<h;y++)for(let x=0;x<w;x++,k+=4){img.data.set(pixel(x,y),k);img.data[k+3]=255}
+  g.putImageData(img,0,0);const t=new THREE.CanvasTexture(c);
+  t.wrapS=t.wrapT=THREE.RepeatWrapping;t.anisotropy=16;t.flipY=false;return t}
+// wm, hm: tile size in metres. height(u,v) in metres.
+function normalMap(w,h,wm,hm,height){const H=new Float32Array(w*h);
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++)H[y*w+x]=height(x/w,y/h);
+  const at=(x,y)=>H[(y+h)%h*w+(x+w)%w];
+  return canvasTexture(w,h,(x,y)=>{const a=-(at(x+1,y)-at(x-1,y))*w/(2*wm),b=-(at(x,y+1)-at(x,y-1))*h/(2*hm),l=Math.hypot(a,b,1);
+    return[127.5+127.5*a/l,127.5+127.5*b/l,127.5+127.5/l,255]})}
+// Two tracks 1.6 m apart in a 6.4 x 9.6 m tile. Returns [pressed 0..1, height].
+function track2(u,v){const x=u*6.4,y=v*9.6,o=Math.min(Math.abs(x-2.4),Math.abs(x-4)),
+  inside=1-smooth(.17,.23,o),block=((y+o*.9)/.24)%1<.5?1:0,ridge=smooth(.19,.26,o)*(1-smooth(.28,.42,o));
+  return[inside*(.6+.4*block),-inside*(.035+.025*block)+.025*ridge+.006*pnoise(u,v,128,192)]}
+const iceAt=(d,s)=>smooth(.67,.71,vnoise(d*.4+13,s*.08));
+function iceTexture(length){const w=64,h=2048,px=new Uint8Array(w*h*4);
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++)px[(y*w+x)*4]=255*iceAt((x/w-.5)*16,y/h*length);
+  const t=new THREE.DataTexture(px,w,h);t.wrapT=THREE.RepeatWrapping;t.magFilter=t.minFilter=THREE.LinearFilter;t.needsUpdate=true;return t}
+function makeMaps(){SSS.uSun.value??=new THREE.Vector3(0,1,0);SSS.uSunCol.value??=new THREE.Color();if(!CARS.value.length)CARS.value=[new THREE.Vector3(),new THREE.Vector3()];return{
+  uSnowN:{value:normalMap(512,512,2.5,2.5,(u,v)=>.018*Math.pow(.5+.5*Math.sin(6.2832*(2*u+7*v+1.3*pnoise(u,v,5,5))),2)+.007*pnoise(u,v,64,64)+.003*pnoise(u,v,200,200))},
+  uRoadN:{value:normalMap(512,768,6.4,9.6,(u,v)=>track2(u,v)[1])},
+  uPress:{value:canvasTexture(512,768,(x,y)=>{const p=255*track2(x/512,y/768)[0];return[p,p,p,255]})},
+  uRockN:{value:normalMap(256,256,1.5,1.5,(u,v)=>.09*pnoise(u,v,6,6)+.05*pnoise(u,v,14,14)+.02*pnoise(u,v,40,40))},
+  ...SSS,uMaps:MAPS,uRough:ROUGH,uAO:AO,uCars:CARS}}
+
+// Rocks beside the road, textured from three sides.
+function buildRocks(scene,snow,track,maps){
+  const material=new THREE.MeshStandardMaterial({color:0x5d6168,roughness:.9,flatShading:true});
+  material.onBeforeCompile=sh=>{Object.assign(sh.uniforms,maps);
+    sh.vertexShader='varying vec3 vW;\n'+sh.vertexShader.replace('#include <begin_vertex>','#include <begin_vertex>\nvW=(modelMatrix*vec4(transformed,1.)).xyz;');
+    sh.fragmentShader='varying vec3 vW;uniform sampler2D uRockN;uniform float uMaps;\n'+sh.fragmentShader.replace('#include <normal_fragment_maps>',`#include <normal_fragment_maps>
+vec3 w=pow(abs(normalize((vec4(normal,0.)*viewMatrix).xyz)),vec3(4.));w/=w.x+w.y+w.z;
+vec2 a=texture2D(uRockN,vW.zy/1.5).xy*2.-1.,b=texture2D(uRockN,vW.xz/1.5).xy*2.-1.,c=texture2D(uRockN,vW.xy/1.5).xy*2.-1.;
+vec3 bump=vec3(0.,a.y,a.x)*w.x+vec3(b.x,0.,b.y)*w.y+vec3(c.x,c.y,0.)*w.z;
+normal=normalize(normal+(viewMatrix*vec4(bump,0.)).xyz*1.6*uMaps);`)};
+  const geo=new THREE.IcosahedronGeometry(1,1),p=geo.attributes.position;
+  for(let i=0;i<p.count;i++){const k=.75+.5*hash(Math.round(p.getX(i)*50),Math.round(p.getY(i)*50+p.getZ(i)*999));p.setXYZ(i,p.getX(i)*k,p.getY(i)*k*.7,p.getZ(i)*k)}
+  const rocks=[];
+  for(let i=4;i<SAMPLES;i+=9){const at=track.at(i,(i%2?1:-1)*(11.5+hash(i,3))),l=snow.locate(at.x,at.z);
+    if(Math.abs(l.d)<10.5||lakeDist(at.x,at.z)<LAKE.w+3)continue;
+    const m=new THREE.Mesh(geo,material),size=.6+hash(i,7);m.scale.setScalar(size);m.rotation.y=hash(i,9)*6.28;
+    m.position.copy(at);m.castShadow=m.receiveShadow=true;scene.add(m);
+    rocks.push({m,base:size*.25,lift:snow.ground(l.d,l.s)})}
+  return on=>rocks.forEach(r=>r.m.position.y=r.base+(on?r.lift:bed(r.m.position.x,r.m.position.z)));
+}
+
+function buildIce(scene,maps){
+  const box=new THREE.Box3();LAKE.pts.forEach(p=>box.expandByPoint(p));box.expandByScalar(LAKE.w);box.min.y=box.max.y=LAKE.y;
+  const size=box.getSize(new THREE.Vector3()),centre=box.getCenter(new THREE.Vector3());
+  const uniforms={tMirror:{value:null},uMatrix:{value:new THREE.Matrix4()},uMirror:MIRROR,uCars:maps.uCars,uAO:maps.uAO};
+  const material=new THREE.MeshStandardMaterial({color:0x14283a,roughness:.08});
+  material.onBeforeCompile=sh=>{Object.assign(sh.uniforms,uniforms);
+    sh.vertexShader='uniform mat4 uMatrix;varying vec4 vM;varying vec3 vW;\n'+sh.vertexShader.replace('#include <begin_vertex>','#include <begin_vertex>\nvec4 wp=modelMatrix*vec4(transformed,1.);vW=wp.xyz;vM=uMatrix*wp;');
+    sh.fragmentShader=`uniform sampler2D tMirror;uniform float uMirror,uAO;uniform vec3 uCars[2];varying vec4 vM;varying vec3 vW;
+vec2 h2(vec2 p){return fract(sin(vec2(dot(p,vec2(127.1,311.7)),dot(p,vec2(269.5,183.3))))*43758.5453);}
+float vn(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h2(i).x,h2(i+vec2(1,0)).x,f.x),mix(h2(i+vec2(0,1)).x,h2(i+1.).x,f.x),f.y);}
+float crack(vec2 p){vec2 i=floor(p),f=fract(p);float a=8.,b=8.;for(int y=-1;y<2;y++)for(int x=-1;x<2;x++){vec2 g=vec2(x,y);float d=length(g+h2(i+g)-f);if(d<a){b=a;a=d;}else b=min(b,d);}return 1.-smoothstep(.01,.035,b-a);}
+`+sh.fragmentShader.replace('#include <color_fragment>',`#include <color_fragment>
+float blown=smoothstep(.65,.77,.65*vn(vW.xz*.12)+.35*vn(vW.xz*.55));
+float line=crack(vW.xz/4.+.15*vn(vW.xz*.7))*(1.-blown);
+diffuseColor.rgb=mix(mix(diffuseColor.rgb,vec3(.8,.86,.92),blown),vec3(.9,.95,1.),line*.8);
+float touch=1.;
+for(int i=0;i<2;i++){vec2 r=vW.xz-uCars[i].xy;float c=cos(uCars[i].z),s=sin(uCars[i].z);vec2 p=abs(vec2(r.x*c-r.y*s,r.x*s+r.y*c));
+  touch*=1.-.6*(1.-smoothstep(0.,1.4,length(max(p-vec2(.75,1.85),0.))));}
+diffuseColor.rgb*=mix(1.,touch,uAO);`).replace('#include <roughnessmap_fragment>',`#include <roughnessmap_fragment>
+roughnessFactor=mix(roughnessFactor,.85,blown);`).replace('#include <opaque_fragment>',`
+float rough=.08+.14*vn(vW.xz*.3);
+vec2 uv=vM.xy/vM.w;float lod=rough*7.,o=rough*.012;
+vec3 mirror=(textureLod(tMirror,uv+vec2(o,o),lod).rgb+textureLod(tMirror,uv-vec2(o,o),lod).rgb+textureLod(tMirror,uv+vec2(o,-o),lod).rgb+textureLod(tMirror,uv+vec2(-o,o),lod).rgb)*.25;
+float facing=clamp(normalize(cameraPosition-vW).y,0.,1.);
+float amount=(.04+.93*pow(1.-facing,2.))*(1.-blown)*(1.-.7*line)*uMirror;
+outgoingLight=mix(outgoingLight,mirror,amount);
+#include <opaque_fragment>`);};
+  const mesh=new THREE.Mesh(new THREE.PlaneGeometry(size.x,size.z).rotateX(-Math.PI/2),material);
+  mesh.position.copy(centre);mesh.receiveShadow=true;scene.add(mesh);
+  // Second render from a camera mirrored below the ice (as in three/addons Reflector).
+  const target=new THREE.WebGLRenderTarget(1,1,{type:THREE.HalfFloatType,generateMipmaps:true,minFilter:THREE.LinearMipmapLinearFilter});
+  uniforms.tMirror.value=target.texture;
+  const eye=new THREE.PerspectiveCamera(),frustum=new THREE.Frustum(),m=new THREE.Matrix4(),up=new THREE.Vector3(0,1,0),
+    plane=new THREE.Plane(),clip=new THREE.Vector4(),q=new THREE.Vector4(),look=new THREE.Vector3();
+  return function render(renderer,camera){
+    camera.updateMatrixWorld();
+    frustum.setFromProjectionMatrix(m.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse));
+    if(!MIRROR.value||!frustum.intersectsBox(box)||box.distanceToPoint(camera.position)>350)return false;
+    target.setSize(innerWidth>>1,innerHeight>>1);
+    camera.getWorldDirection(look).add(camera.position);look.y=2*LAKE.y-look.y;
+    eye.position.copy(camera.position);eye.position.y=2*LAKE.y-eye.position.y;
+    eye.up.set(0,1,0).applyQuaternion(camera.quaternion);eye.up.y*=-1;
+    eye.lookAt(look);eye.far=camera.far;eye.updateMatrixWorld();eye.projectionMatrix.copy(camera.projectionMatrix);
+    uniforms.uMatrix.value.set(.5,0,0,.5,0,.5,0,.5,0,0,.5,.5,0,0,0,1).multiply(eye.projectionMatrix).multiply(eye.matrixWorldInverse);
+    plane.setFromNormalAndCoplanarPoint(up,centre).applyMatrix4(eye.matrixWorldInverse);
+    clip.set(plane.normal.x,plane.normal.y,plane.normal.z,plane.constant);
+    const p=eye.projectionMatrix.elements;
+    q.set((Math.sign(clip.x)+p[8])/p[0],(Math.sign(clip.y)+p[9])/p[5],-1,(1+p[10])/p[14]);
+    clip.multiplyScalar(2/clip.dot(q));p[2]=clip.x;p[6]=clip.y;p[10]=clip.z+1;p[14]=clip.w;
+    mesh.visible=false;renderer.shadowMap.autoUpdate=!scene.children.some(o=>o.isDirectionalLight&&o.shadow.map);
+    renderer.setRenderTarget(target);renderer.clear();renderer.render(scene,eye);renderer.setRenderTarget(null);
+    mesh.visible=true;renderer.shadowMap.autoUpdate=true;
+    return true};
+}
+
+function buildSnow(scene,curve){
+  const len=curve.getLength(),N=Math.ceil(len/.4),step=len/N;
+  const pts=curve.getSpacedPoints(N).slice(0,N),cells=new Map();
+  pts.forEach((p,i)=>{if(i%2)return;const k=Math.floor(p.x/16)+','+Math.floor(p.z/16);(cells.get(k)||cells.set(k,[]).get(k)).push(p)});
+  function roadDist(x,z){let best=2304;const cx=Math.floor(x/16),cz=Math.floor(z/16);
+    for(let r=0;r<=3;r++){for(let a=-r;a<=r;a++)for(let b=-r;b<=r;b++){if(Math.max(Math.abs(a),Math.abs(b))!==r)continue;
+      for(const p of cells.get((cx+a)+','+(cz+b))||[]){const q=(p.x-x)**2+(p.z-z)**2;if(q<best)best=q}}
+      if(best<=(r*16)**2)break}
+    return Math.sqrt(best)}
+  // Ice from 480 to 680 m round the lap, clear of the dark forest.
+  LAKE.pts=[];for(let m=508;m<=652;m+=4)LAKE.pts.push(pts[Math.round(m/step)]);
+  function height(x,z,rd){const d=lakeDist(x,z);return bed(x,z,d)+bumps(x,z,rd)*smooth(LAKE.w,LAKE.w+4,d)}
+  BANK.length=0;for(let m=90;m<=210;m+=3)BANK.push(pts[Math.round(m/step)]);
+  function bumps(x,z,rd){const e=rd-ROAD_HALF;
+    if(e<=0)return .03*vnoise(x*3,z*3);
+    const bank=(.4+.6*smooth(.25,.75,fbm(x*.7,z*.7)))*smooth(0,1,e)*(1-smooth(2,4.5,e));
+    const drift=1.5*smooth(.25,.75,fbm(x/20,z/20))*smooth(2.5,7,e);
+    let near=1e9;for(const p of BANK)near=Math.min(near,(p.x-x)**2+(p.z-z)**2);
+    const tall=1-smooth(13,22,Math.sqrt(near));
+    const ridge=(1.25+.3*fbm(x*.9,z*.9))*smooth(0,1.1,e)*(1-smooth(1.3,3.4,e));
+    return .03*vnoise(x*3,z*3)*(1-smooth(0,.5,e))+Math.max(bank+(ridge-bank)*tall,drift)}
+  function frame(s){const t=((s/step)%N+N)%N,i=Math.floor(t),a=pts[i],b=pts[(i+1)%N],l=Math.hypot(b.x-a.x,b.z-a.z),dx=(b.x-a.x)/l,dz=(b.z-a.z)/l;
+    return{x:a.x+(b.x-a.x)*(t-i),z:a.z+(b.z-a.z)*(t-i),dx,dz}}
+  // Height at d metres across the road, s metres along it.
+  function ground(d,s){const f=frame(s),x=f.x+f.dz*d,z=f.z-f.dx*d;return height(x,z,roadDist(x,z))}
+
+  const maps=makeMaps(),iceLength=Math.round(len/9.6)*9.6;
+  maps.uIce={value:iceTexture(iceLength)};maps.uIceLen={value:iceLength};
+  const material=new THREE.MeshStandardMaterial({roughness:.85,flatShading:true,side:THREE.DoubleSide});
+  material.onBeforeCompile=sh=>{
+    Object.assign(sh.uniforms,maps);
+    sh.vertexShader='attribute float thin;varying float vThin,vY;attribute vec4 road;varying vec4 vRoad;attribute float rd;varying float vRd;varying vec2 vXZ;\n'+sh.vertexShader.replace('#include <begin_vertex>','#include <begin_vertex>\nvRd=rd;vXZ=position.xz;vThin=thin;vY=position.y;vRoad=road;');
+    sh.fragmentShader=`varying vec4 vRoad;uniform sampler2D uSnowN,uRoadN,uPress;uniform sampler2D uIce;uniform float uIceLen;uniform float uSSS,uThin,uScale;uniform vec3 uSun,uSunCol;varying float vThin,vY;uniform float uMaps,uRough,uAO;uniform vec3 uCars[2];varying float vRd;varying vec2 vXZ;
+float h(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+float vn(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+1.),f.x),f.y);}
+float fb(vec2 p){float s=0.,a=.5;for(int o=0;o<4;o++){s+=a*vn(p);p*=2.;a*=.5;}return s/.9375;}
+`+sh.fragmentShader.replace('#include <color_fragment>',`#include <color_fragment>
+float n=smoothstep(.3,.7,fb(vXZ*.35));
+vec3 snow=mix(vec3(.66,.74,.86),vec3(.88,.9,.92),n);
+vec2 roadUV=vec2(vRoad.x/6.4+.5,vRoad.y/9.6);
+float onRoad=1.-smoothstep(7.4,8.4,vRd);
+vec3 road=mix(vec3(.24,.29,.36),vec3(.4,.45,.52),fb(vXZ*2.5));
+diffuseColor.rgb=mix(road,snow,smoothstep(7.9,8.2,vRd));
+diffuseColor.rgb*=1.-.42*texture2D(uPress,roadUV).r*onRoad*uMaps;
+float ice=uRough*onRoad*texture2D(uIce,vec2(vRoad.x/16.+.5,vRoad.y/uIceLen)).r;
+diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.09,.2,.32),ice*.85);
+diffuseColor.rgb*=1.-.18*texture2D(uPress,roadUV).r*onRoad*uAO;
+float touch=1.;
+for(int i=0;i<2;i++){vec2 r=vXZ-uCars[i].xy;float c=cos(uCars[i].z),sn=sin(uCars[i].z);
+  vec2 p=abs(vec2(r.x*c-r.y*sn,r.x*sn+r.y*c));
+  touch*=1.-.72*(1.-smoothstep(0.,1.9,length(max(p-vec2(.75,1.85),0.))));
+  touch*=1.-.8*(1.-smoothstep(0.,.65,length(max(abs(p-vec2(1.,1.35))-vec2(.16,.3),0.))));}
+diffuseColor.rgb*=mix(1.,touch,uAO);`).replace('#include <roughnessmap_fragment>',`#include <roughnessmap_fragment>
+float shine=mix(mix(.8,.5,texture2D(uPress,roadUV).r*onRoad),.08,ice);
+roughnessFactor=mix(1.,shine,uRough);`).replace('#include <opaque_fragment>',`
+float snowy=(1.-onRoad)*uSSS;
+vec3 ray=normalize(vec3(vXZ.x,vY,vXZ.y)-cameraPosition);
+float into=pow(max(dot(ray,uSun),0.),3.);
+float lit=dot(reflectedLight.directDiffuse,vec3(.333))*(1./uScale);
+float dim=1.-smoothstep(.02,.35,lit);
+outgoingLight+=uSunCol*vec3(1.,1.05,.9)*vThin*uThin*into*snowy*(.2+1.5*dim)*uScale;
+outgoingLight+=vec3(.01,.07,.26)*dim*snowy*uScale;
+#include <opaque_fragment>`).replace('#include <normal_fragment_maps>',`#include <normal_fragment_maps>
+vec2 sn=texture2D(uSnowN,vXZ/2.5).xy*2.-1.,rn=texture2D(uRoadN,roadUV).xy*2.-1.;
+vec3 along=vec3(vRoad.z,0.,vRoad.w),side=vec3(vRoad.w,0.,-vRoad.z);
+vec3 bump=mix(vec3(sn.x,0.,sn.y),side*rn.x+along*rn.y,onRoad);
+normal=normalize(normal+(viewMatrix*vec4(bump,0.)).xyz*1.5*uMaps*(1.-.9*ice));`)};
+
+  const parts=[];
+  function piece(xyz,rd,road,cols){const g=new THREE.BufferGeometry(),n=rd.length,pos=new THREE.Float32BufferAttribute(xyz,3);
+    g.setAttribute('position',pos);g.setAttribute('road',new THREE.Float32BufferAttribute(road||rd.flatMap(()=>[99,0,0,1]),4));g.setAttribute('rd',new THREE.Float32BufferAttribute(rd,1));
+    const h=new Float32Array(n);for(let i=0;i<n;i++)h[i]=height(xyz[i*3],xyz[i*3+2],rd[i]);
+    const flat=new Float32Array(n);for(let i=0;i<n;i++)flat[i]=bed(xyz[i*3],xyz[i*3+2]);
+    const mesh=new THREE.Mesh(g,material);mesh.receiveShadow=true;scene.add(mesh);
+    const thin=new Float32Array(n),dc=cols>200?10:1,dr=(cols>200?4:1)*cols;
+    for(let i=0;i<n;i++){const c=i%cols;if(c<dc||c>=cols-dc||i<dr||i>=n-dr)continue;
+      thin[i]=smooth(.008,.1,h[i]-(h[i-dc]+h[i+dc]+h[i-dr]+h[i+dr])/4)}
+    g.setAttribute('thin',new THREE.BufferAttribute(thin,1));
+    const part={mesh,pos,h,flat,full:g};parts.push(part);return part}
+  const grid=(rows,cols)=>{const ix=[];for(let r=0;r<rows.length-1;r++)for(let c=0;c<cols-1;c++){
+    const a=rows[r]*cols+c,b=rows[r+1]*cols+c;ix.push(a,b,a+1,a+1,b,b+1)}return ix};
+
+  // Across: every 0.15 m up to 6 m past the road edge, then wider.
+  const half=[];for(let d=0,w=.15;d<40;d+=w){half.push(d);if(d>ROAD_HALF+6)w*=1.2}half.push(40);
+  const across=[...half.slice(1).reverse().map(d=>-d),...half],cols=across.length;
+  for(let start=0;start<N;start+=100){
+    const rows=Math.min(100,N-start),xyz=[],rd=[],road=[];
+    for(let r=0;r<=rows;r++){const f=frame((start+r)*step);
+      for(const d of across){const x=f.x+f.dz*d,z=f.z-f.dx*d;road.push(d,(start+r)*step*Math.round(len/9.6)*9.6/len,f.dx,f.dz);xyz.push(x,0,z);rd.push(Math.abs(d)<=ROAD_HALF?Math.min(Math.abs(d),roadDist(x,z)):roadDist(x,z))}}
+    const part=piece(xyz,rd,road,cols),all=[...Array(rows+1).keys()],few=all.filter(r=>r%8===0||r===rows);
+    part.full.setIndex(grid(all,cols));
+    part.far=part.full.clone();part.far.attributes.position=part.pos;part.far.setIndex(grid(few,cols));
+    part.centre=frame((start+rows/2)*step);
+  }
+  // Coarse fields beyond the strip.
+  const xyz=[],rd=[],M=151;
+  for(let r=0;r<M;r++)for(let c=0;c<M;c++){const x=30+(c-75)*4,z=(r-75)*4;xyz.push(x,0,z);rd.push(roadDist(x,z))}
+  const field=piece(xyz,rd,null,M);field.full.setIndex(grid([...Array(M).keys()],M));
+
+  return{ground,step,len,maps,
+    set(on){SSS.uThin.value=on?1:0;for(const p of parts){const hidden=p===field;
+        for(let i=0;i<p.h.length;i++)p.pos.array[i*3+1]=hidden&&p.full.attributes.rd.array[i]<36?-4:on?p.h[i]:p.flat[i];
+        p.pos.needsUpdate=true;p.full.computeBoundingSphere();if(p.far)p.far.boundingSphere=p.full.boundingSphere}},
+    lod(at){for(const p of parts)if(p.far)p.mesh.geometry=Math.hypot(p.centre.x-at.x,p.centre.z-at.z)>80?p.far:p.full},
+    // World position to (d, s).
+    locate(x,z,near){let best=1e9,j=0;const from=near===undefined?0:near-40,to=near===undefined?N:near+40;
+      for(let k=from;k<to;k++){const i=(k%N+N)%N,q=(pts[i].x-x)**2+(pts[i].z-z)**2;if(q<best){best=q;j=i}}
+      const f=frame(j*step);return{d:(x-f.x)*f.dz-(z-f.z)*f.dx,s:j*step+(x-f.x)*f.dx+(z-f.z)*f.dz}}};
+}
+// Circuit geometry and scenery.
+const ROAD_HALF = 8, SAMPLES = 600;
+
+function buildTrack(scene) {
+  const pts = [[0,0],[0,110],[45,180],[130,175],[165,110],[110,55],[145,-10],[190,-75],[135,-140],[45,-125],[0,-75]]
+    .map(([x, z]) => new THREE.Vector3(x, 0, z));
+  const curve = new THREE.CatmullRomCurve3(pts, true, 'centripetal');
+  const points = curve.getSpacedPoints(SAMPLES).slice(0, SAMPLES);
+  const dirs = points.map((p, i) => points[(i + 1) % SAMPLES].clone().sub(p).normalize());
+  const sides = dirs.map(d => new THREE.Vector3(d.z, 0, -d.x));
+  const at = (i, off, y = 0) => points[i].clone().addScaledVector(sides[i], off).setY(y);
+
+  const snow = buildSnow(scene, curve);
+
+  // Start/finish line
+  for (let n = 0; n < 16; n++) for (let r = 0; r < 2; r++) {
+    const tile = new THREE.Mesh(new THREE.BoxGeometry(1, .02, 1),
+      new THREE.MeshStandardMaterial({ color: (n + r) % 2 ? 0x111111 : 0xffffff }));
+    tile.position.copy(at(0, n - 7.5, .05)).addScaledVector(dirs[0], r);
+    tile.rotation.y = Math.atan2(dirs[0].x, dirs[0].z);
+    scene.add(tile);
+  }
+
+  // Pine trees, kept clear of every part of the road
+  const trees = [];
+  while (trees.length < 450) {
+    const x = Math.random() * 440 - 130, z = Math.random() * 480 - 240;
+    if (points.every(p => (p.x - x) ** 2 + (p.z - z) ** 2 > 260) && !(x < -8 && x > -70 && z > -20 && z < 190) && lakeDist(x, z) > LAKE.w + 3) trees.push([x, z, .7 + Math.random()]);
+  }
+  // A loose row on the sun side (right) of the first 150 m.
+  for (let i = 14, n = 0; i < 104; i += 21 + (n % 3) * 3, n++) {
+    const p = at(i, -12.5 - hash(n, 11));
+    trees.push([p.x, p.z, 1.6 + hash(n, 17) * .25]);
+  }
+  const metre = snow.len / SAMPLES;
+  for (let i = Math.round(220 / metre), n = 0; i < 420 / metre; i += 3, n++) for (const side of [-1, 1]) for (const row of [0, 1]) {
+    const k = n * 4 + (side > 0 ? 2 : 0) + row, p = at(i + (k % 3) - 1, side * (11.5 + row * 7 + hash(k, 23) * 3));
+    trees.push([p.x, p.z, 1.05 + hash(k, 29) * .55]);
+  }
+  const lift = trees.map(([x, z]) => { const l = snow.locate(x, z); return snow.ground(l.d, l.s); });
+  const stands = [];
+  const ice = buildIce(scene, snow.maps);
+  const liftRocks = buildRocks(scene, snow, { at }, snow.maps);
+  const dummy = new THREE.Object3D();
+  for (const [radius, height, y, color] of [[2.8, 5, 3.5, 0x1f3d33], [2, 4, 5.8, 0x335248], [1, 2, 7.6, 0xdde7ee]]) {
+    const mesh = new THREE.InstancedMesh(new THREE.ConeGeometry(radius, height, 8),
+      new THREE.MeshStandardMaterial({ color, roughness: .9 }), trees.length);
+    trees.forEach(([x, z, s], i) => {
+      dummy.position.set(x, y * s, z);
+      dummy.scale.setScalar(s);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+    });
+    mesh.castShadow = true;
+    scene.add(mesh);
+    stands.push({ mesh, y });
+  }
+  function setNoise(on) {
+    snow.set(on);
+    liftRocks(on);
+    for (const { mesh, y } of stands) {
+      trees.forEach(([x, z, s], i) => {
+        dummy.position.set(x, y * s + (on ? lift[i] : bed(x, z)), z);
+        dummy.scale.setScalar(s);
+        dummy.updateMatrix();
+        mesh.setMatrixAt(i, dummy.matrix);
+      });
+      mesh.instanceMatrix.needsUpdate = true;
+    }
+  }
+  return { points, dirs, sides, at, snow, setNoise, ice };
+}
+// Car model and driving physics. Units: metres and seconds.
+const MAX_SPEED = 45, MAX_REVERSE = 10;
+
+function createCar(scene, color, track, index, offset) {
+  const mesh = new THREE.Group();
+  const paint = new THREE.MeshPhysicalMaterial({ color, metalness: .15, roughness: .25, clearcoat: 1, clearcoatRoughness: .05 });
+  const chrome = new THREE.MeshStandardMaterial({ color: 0xeef2f6, metalness: 1, roughness: .2 });
+  const glass = new THREE.MeshStandardMaterial({ color: 0x223746, metalness: .2, roughness: .05 });
+  const rubber = new THREE.MeshStandardMaterial({ color: 0x0b0b0c, roughness: .9 });
+  const dark = new THREE.MeshStandardMaterial({ color: 0x151a20, metalness: .4, roughness: .2 });
+  const box = (w, h, d, y, z, m) => {
+    const b = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m);
+    b.position.set(0, y, z);
+    b.castShadow = true;
+    mesh.add(b);
+  };
+  box(2, .6, 4.2, .8, 0, paint);
+  box(1.8, .6, 2, 1.4, -.3, dark);
+  box(1.85, .12, 1.5, 1.75, -.4, paint);
+  box(2, .1, .5, 1.45, -1.95, dark);
+  box(1.6, .42, .03, 1.45, -1.32, glass);
+  box(2.1, .2, .22, .58, -2.16, chrome);
+  box(1.6, .15, .05, .9, 2.12, new THREE.MeshBasicMaterial({ color: 0xfff4c2 }));
+  box(1.6, .15, .05, .9, -2.12, new THREE.MeshBasicMaterial({ color: 0xff2a1a }));
+  const tyre = new THREE.CylinderGeometry(.48, .48, .4, 16).rotateZ(Math.PI / 2);
+  for (const x of [-1, 1]) for (const z of [-1.35, 1.35]) {
+    const w = new THREE.Mesh(tyre, rubber);
+    w.position.set(x, .5, z);
+    w.castShadow = true;
+    mesh.add(w);
+  }
+  scene.add(mesh);
+  const d = track.dirs[index];
+  const car = { mesh, pos: track.at(index, offset), heading: Math.atan2(d.x, d.z), speed: 0,
+    index, progress: index - SAMPLES, finish: null };
+  mesh.position.copy(car.pos);
+  mesh.rotation.y = car.heading;
+  return car;
+}
+
+// throttle: 1 forward, -1 brake/reverse, 0 coast. steer: 1 left, -1 right.
+function driveCar(car, throttle, steer, dt, track) {
+  car.steer = steer;
+  let v = car.speed;
+  if (throttle > 0) v += (v < 0 ? 30 : 16 * (1 - Math.max(v, 0) / MAX_SPEED)) * dt;
+  else if (throttle < 0) v -= (v > 0 ? 28 : 8) * dt;
+  else v -= Math.sign(v) * Math.min(Math.abs(v), 4 * dt);
+  car.speed = v = Math.max(-MAX_REVERSE, Math.min(MAX_SPEED, v));
+
+  // Turning needs movement, and grip limits it at speed.
+  const turn = Math.min(Math.abs(v) / 8, 1) * Math.min(1.9, 30 / Math.max(Math.abs(v), 1));
+  car.heading += steer * turn * Math.sign(v) * dt;
+  car.pos.x += Math.sin(car.heading) * v * dt;
+  car.pos.z += Math.cos(car.heading) * v * dt;
+}
+
+// Track progress and keep the car between the snow banks.
+function followTrack(car, dt, track) {
+  let best = car.index, bestD = Infinity;
+  for (let o = -12; o <= 12; o++) {
+    const i = (car.index + o + SAMPLES) % SAMPLES;
+    const d = car.pos.distanceToSquared(track.points[i]);
+    if (d < bestD) { bestD = d; best = i; }
+  }
+  let step = best - car.index;
+  if (step > SAMPLES / 2) step -= SAMPLES;
+  if (step < -SAMPLES / 2) step += SAMPLES;
+  car.progress += step;
+  car.index = best;
+
+  const side = track.sides[best];
+  const lateral = car.pos.clone().sub(track.points[best]).dot(side);
+  const limit = ROAD_HALF - 1;
+  car.lateral = lateral;
+  car.bank = Math.abs(lateral) > limit;
+  if (Math.abs(lateral) > limit) {
+    car.pos.addScaledVector(side, Math.sign(lateral) * limit - lateral);
+    car.speed *= Math.pow(.35, dt);
+  }
+  car.mesh.position.copy(car.pos);
+  car.mesh.rotation.y = car.heading;
+}
+// Scene, input, AI, race rules, camera and main loop.
+const LAPS = 3;
+
+// Snow spray: a fixed ring of flakes, each a formula of its age. Nothing grows.
+function createSpray(scene, light, flakeStep) {
+  const N = 12000, born = new Float32Array(N).fill(-99), f = new Float32Array(N * 10), dist = new Float32Array(N);
+  const alive = new Int32Array(N), order = new Int32Array(N), bins = new Int32Array(1024);
+  const geo = new THREE.InstancedBufferGeometry().copy(new THREE.PlaneGeometry(1, 1));
+  const at = new THREE.InstancedBufferAttribute(new Float32Array(N * 3), 3), look = new THREE.InstancedBufferAttribute(new Float32Array(N * 4), 4);
+  geo.setAttribute('at', at);
+  geo.setAttribute('look', look);
+  geo.instanceCount = 0;
+  const material = new THREE.ShaderMaterial({ transparent: true, depthWrite: false, uniforms: light,
+    vertexShader: `attribute vec3 at;attribute vec4 look;uniform vec3 uSun;varying vec2 v;varying vec4 l;varying float sun;
+void main(){v=position.xy*2.;l=look;sun=pow(max(dot(normalize(at-cameraPosition),uSun),0.),3.);
+vec4 mv=viewMatrix*vec4(at,1.);mv.xy+=position.xy*look.x;gl_Position=projectionMatrix*mv;}`,
+    fragmentShader: `uniform vec3 uSunCol;uniform float uScale;varying vec2 v;varying vec4 l;varying float sun;
+void main(){float r=length(v);if(r>1.)discard;float a=l.y;
+if(l.z<.5){vec2 p=v*6.+l.w*91.,c=floor(p);float g=fract(sin(dot(c,vec2(12.9898,78.233)))*43758.5453);a*=(step(.45,g)*(1.-smoothstep(.2,.55,length(fract(p)-.5-(vec2(fract(g*7.),fract(g*13.))-.5)*.6)))+.16)*(1.-r*r);}
+else a*=1.-smoothstep(.6,1.,r);
+vec3 col=(vec3(.5,.6,.78)+uSunCol*(.3+1.7*sun))*(l.z>1.5?.6:.8);
+gl_FragColor=vec4(col*uScale,a);
+#include <tonemapping_fragment>
+#include <colorspace_fragment>
+}` });
+  const mesh = new THREE.Mesh(geo, material);
+  mesh.frustumCulled = false;
+  scene.add(mesh);
+  let next = 0;
+  const rand = (a, b) => a + Math.random() * (b - a);
+
+  function flake(car, wheel, time, dt) {
+    const i = next, o = i * 10, sin = Math.sin(car.heading), cos = Math.cos(car.heading);
+    next = (next + 1) % N;
+    const side = wheel % 2 ? 1 : -1, along = wheel < 2 ? 1.35 : -1.35, back = Math.random() * dt;
+    const x = car.pos.x + cos * side + sin * (along - car.speed * back);
+    const z = car.pos.z - sin * side + cos * (along - car.speed * back);
+    const roll = Math.random(), kind = roll < .68 ? 0 : roll < .96 ? 1 : 2;
+    const out = side * rand(.5, 4) - car.steer * rand(0, 4), v = car.speed * rand(.1, .5);
+    born[i] = time - back;
+    f.set([x, car.mesh.position.y + .25, z, sin * v + cos * out, rand(1, 4.5), cos * v - sin * out,
+      kind, kind === 0 ? rand(.3, .7) : kind === 1 ? rand(.04, .09) : rand(.12, .25), rand(.8, 1.6), Math.random()], o);
+  }
+
+  const carried = new Map();
+  return {
+    mesh,
+    emit(car, dt, time) {
+      if (!mesh.visible) return;
+      const c = carried.get(car) || { n: 0, wait: 0, bank: false };
+      carried.set(car, c);
+      const speed = Math.abs(car.speed);
+      const onIce = lakeDist(car.pos.x, car.pos.z) < LAKE.w ? .2 : 1 - .75 * iceAt(car.lateral, car.progress * flakeStep);
+      c.n += dt * 1100 * Math.min(speed / 22, 1) * (1 + 1.6 * Math.abs(car.steer)) * onIce;
+      for (; c.n >= 1; c.n--) flake(car, Math.floor(Math.random() * 4), time, dt);
+      c.wait -= dt;
+      if (car.bank && !c.bank && speed > 4 && c.wait <= 0) {
+        const wheel = car.lateral > 0 ? 1 : 0;
+        for (let i = 0; i < 700; i++) flake(car, wheel + (i % 2) * 2, time, .06);
+        c.wait = .5;
+      }
+      c.bank = car.bank;
+    },
+    draw(time, camera) {
+      let n = 0;
+      bins.fill(0);
+      for (let i = 0; i < N; i++) {
+        const o = i * 10, age = time - born[i];
+        if (age < 0 || age > f[o + 8]) continue;
+        const kind = f[o + 6], drag = kind === 0 ? 2.6 : kind === 1 ? 1.6 : .5, g = kind === 0 ? 2 : kind === 1 ? 5 : 9.8;
+        const k = (1 - Math.exp(-drag * age)) / drag;
+        const x = f[o] + f[o + 3] * k, z = f[o + 2] + f[o + 5] * k, y = f[o + 1] + (f[o + 4] + g / drag) * k - g * age / drag;
+        if (y < f[o + 1] - .4) continue;
+        const d = Math.hypot(x - camera.position.x, y - camera.position.y, z - camera.position.z);
+        dist[i] = Math.min(1023, d * 6) | 0;
+        bins[dist[i]]++;
+        alive[n++] = i;
+        f.tmp ??= new Float32Array(N * 3);
+        f.tmp.set([x, y, z], i * 3);
+      }
+      for (let b = 1023, sum = 0; b >= 0; b--) { const c = bins[b]; bins[b] = sum; sum += c; }
+      for (let j = 0; j < n; j++) order[bins[dist[alive[j]]]++] = alive[j];
+      for (let j = 0; j < n; j++) {
+        const i = order[j], o = i * 10, age = (time - born[i]) / f[o + 8], kind = f[o + 6];
+        at.array.set(f.tmp.subarray(i * 3, i * 3 + 3), j * 3);
+        look.array.set([f[o + 7] * (kind === 0 ? 1 + 2.2 * age : 1), (kind === 0 ? .55 : .95) * (1 - age * age), kind, f[o + 9]], j * 4);
+      }
+      geo.instanceCount = n;
+      at.needsUpdate = look.needsUpdate = true;
+    },
+  };
+}
+
+// Thin low fog lit by headlights and by the sun where its shadow map lets it through.
+function createBeams(camera, lamp, points) {
+  const W = 128, box = { x: -150, z: -250, size: 500 }, mask = new Uint8Array(W * W * 4);
+  const metre = points.length / 921.6, wood = points.slice(Math.round(220 * metre), Math.round(420 * metre));
+  for (let j = 0; j < W; j++) for (let i = 0; i < W; i++) {
+    const x = box.x + (i + .5) / W * box.size, z = box.z + (j + .5) / W * box.size;
+    let near = 1e9;
+    for (const p of wood) near = Math.min(near, Math.hypot(p.x - x, p.z - z));
+    mask[(j * W + i) * 4] = 255 * (1 - smooth(16, 28, near));
+  }
+  const forest = new THREE.DataTexture(mask, W, W);
+  forest.magFilter = forest.minFilter = THREE.LinearFilter;
+  forest.needsUpdate = true;
+  const vec = () => [0, 1, 2, 3].map(() => new THREE.Vector3());
+  const u = { tDepth: { value: null }, tColor: { value: null }, tFog: { value: null }, tForest: { value: forest },
+    uShadow: { value: null }, uShadowOn: { value: 0 }, uShadowM: { value: lamp.shadow.matrix },
+    uInvProj: { value: camera.projectionMatrixInverse }, uWorld: { value: camera.matrixWorld }, uTexel: { value: new THREE.Vector2() },
+    uLight: { value: vec() }, uDir: { value: vec() }, uSun: SSS.uSun, uSunCol: SSS.uSunCol, uScale: SSS.uScale };
+  const vertexShader = 'varying vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}';
+  const march = new THREE.ShaderMaterial({ uniforms: u, vertexShader, depthTest: false, fragmentShader: `precision highp sampler2DShadow;
+uniform sampler2D tDepth,tForest;uniform sampler2DShadow uShadow;uniform float uShadowOn;uniform mat4 uShadowM,uInvProj,uWorld;
+uniform vec3 uLight[4],uDir[4],uSun,uSunCol;varying vec2 vUv;
+float h(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+float vn(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+1.),f.x),f.y);}
+void main(){
+  vec4 v=uInvProj*vec4(vec3(vUv,texture2D(tDepth,vUv).r)*2.-1.,1.);
+  vec3 end=(uWorld*vec4(v.xyz/v.w,1.)).xyz,start=uWorld[3].xyz,ray=end-start;
+  float len=min(length(ray),90.),step=len/30.;ray=normalize(ray);
+  float jitter=fract(52.98*fract(dot(gl_FragCoord.xy,vec2(.0671,.0058))));
+  float phase=.25+1.6*pow(max(dot(ray,uSun),0.),4.);
+  vec3 sum=vec3(0.);
+  for(int i=0;i<30;i++){
+    vec3 p=start+ray*(float(i)+jitter)*step;
+    float wood=texture2D(tForest,(p.xz-vec2(-150.,-250.))/500.).r;
+    float fog=exp(-max(p.y,0.)/3.5)*(.25+1.5*vn(p.xz*.13+p.y*.21))*(1.+2.5*wood)*.008;
+    vec4 q=uShadowM*vec4(p,1.);q.xyz/=q.w;
+    float open=1.;
+    if(uShadowOn>.5&&all(greaterThan(q.xyz,vec3(0.)))&&all(lessThan(q.xyz,vec3(1.))))open=texture(uShadow,vec3(q.xy,q.z-.001));
+    vec3 light=uSunCol*vec3(1.,1.6,2.)*open*phase*1.3;
+    for(int k=0;k<4;k++){vec3 d=p-uLight[k];float r=length(d),c=dot(d/r,uDir[k]);
+      light+=vec3(1.,.92,.75)*smoothstep(.93,.985,c)*(1.-smoothstep(16.,34.,r))*10./(1.+.03*r*r);}
+    sum+=light*fog*step;
+  }
+  gl_FragColor=vec4(sum,1.);
+}` });
+  const add = new THREE.ShaderMaterial({ uniforms: u, vertexShader, depthTest: false, fragmentShader: `
+uniform sampler2D tColor,tFog;uniform vec2 uTexel;uniform float uScale;varying vec2 vUv;
+void main(){vec3 s=vec3(0.);for(int y=-1;y<2;y++)for(int x=-1;x<2;x++)s+=texture2D(tFog,vUv+vec2(x,y)*uTexel*1.5).rgb;
+s/=9.;s=.3*(1.-exp(-s/.3));
+vec4 c=texture2D(tColor,vUv);gl_FragColor=vec4(c.rgb+s*uScale,c.a);}` });
+  const half = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false });
+  const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2)), stage = new THREE.Scene(), flat = new THREE.OrthographicCamera();
+  quad.frustumCulled = false;
+  stage.add(quad);
+  u.tFog.value = half.texture;
+  return {
+    enabled: true, needsSwap: true, uniforms: u,
+    setSize(w, h) { half.setSize(w >> 1, h >> 1); u.uTexel.value.set(2 / w, 2 / h); },
+    render(renderer, write, read) {
+      u.tDepth.value = read.depthTexture;
+      u.tColor.value = read.texture;
+      const map = lamp.castShadow && lamp.shadow.map;
+      u.uShadow.value = map ? map.depthTexture : null;
+      u.uShadowOn.value = map ? 1 : 0;
+      quad.material = march;
+      renderer.setRenderTarget(half);
+      renderer.render(stage, flat);
+      quad.material = add;
+      renderer.setRenderTarget(write);
+      renderer.render(stage, flat);
+    },
+    // Two headlights per car, at its nose, tipped slightly down.
+    aim(cars) {
+      cars.forEach((car, c) => [-.65, .65].forEach((side, n) => {
+        const sin = Math.sin(car.heading), cos = Math.cos(car.heading), k = c * 2 + n;
+        u.uLight.value[k].set(car.pos.x + cos * side + sin * 2.2, car.mesh.position.y + .85, car.pos.z - sin * side + cos * 2.2);
+        u.uDir.value[k].set(sin, -.07, cos).normalize();
+      }));
+    },
+  };
+}
+
+// Motion blur: where was each point one picture ago? Cars use their own last position.
+function createMotion(camera, cars) {
+  const v = 'varying vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}';
+  const u = { tColor: { value: null }, tDepth: { value: null }, uInvProj: { value: camera.projectionMatrixInverse }, uWorld: { value: camera.matrixWorld },
+    uPrev: { value: new THREE.Matrix4() }, uInv: { value: [new THREE.Matrix4(), new THREE.Matrix4()] }, uMove: { value: [new THREE.Matrix4(), new THREE.Matrix4()] } };
+  const blur = new THREE.ShaderMaterial({ uniforms: u, vertexShader: v, depthTest: false, fragmentShader: `
+uniform sampler2D tColor,tDepth;uniform mat4 uInvProj,uWorld,uPrev,uInv[2],uMove[2];varying vec2 vUv;
+vec4 worldAt(vec2 uv){vec4 p=uInvProj*vec4(vec3(uv,texture2D(tDepth,uv).r)*2.-1.,1.);return uWorld*vec4(p.xyz/p.w,1.);}
+bool inBox(vec3 l){return abs(l.x)<1.35&&l.y>.08&&l.y<2.1&&abs(l.z)<2.5;}
+int carAt(vec4 w){if(inBox((uInv[0]*w).xyz))return 1;if(inBox((uInv[1]*w).xyz))return 2;return 0;}
+void main(){
+  vec4 w=worldAt(vUv);int car=carAt(w);
+  vec4 before=car==1?uMove[0]*w:car==2?uMove[1]*w:w;
+  vec4 q=uPrev*before;
+  vec2 move=q.w>0.?vUv-(q.xy/q.w*.5+.5):vec2(0.);
+  float len=length(move);if(len>.08)move*=.08/len;
+  vec3 sum=texture2D(tColor,vUv).rgb;float n=1.;
+  for(int i=0;i<16;i++){vec2 uv=clamp(vUv+move*(float(i)/15.-.5),0.,1.);
+    if(carAt(worldAt(uv))!=car)continue;
+    sum+=texture2D(tColor,uv).rgb;n+=1.;}
+  gl_FragColor=vec4(sum/n,1.);
+}` });
+  const copy = new THREE.ShaderMaterial({ uniforms: { tColor: { value: null } }, vertexShader: v, depthTest: false,
+    fragmentShader: 'uniform sampler2D tColor;varying vec2 vUv;void main(){gl_FragColor=texture2D(tColor,vUv);}' });
+  // Its own target, so the depth picture is never read and written at once.
+  const own = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false });
+  copy.uniforms.tColor.value = own.texture;
+  const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2)), stage = new THREE.Scene(), flat = new THREE.OrthographicCamera();
+  quad.frustumCulled = false;
+  stage.add(quad);
+  const last = [], now = new THREE.Matrix4(), turn = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0), one = new THREE.Vector3(1, 1, 1);
+  let first = true;
+  const depth = { enabled: true, needsSwap: false, setSize() {}, render(r, write, read) { u.tDepth.value = read.depthTexture; } };
+  return {
+    enabled: true, needsSwap: true, depth,
+    setSize(w, h) { own.setSize(w, h); },
+    render(renderer, write, read) {
+      u.tColor.value = read.texture;
+      cars.forEach((car, i) => {
+        now.compose(car.mesh.position, turn.setFromAxisAngle(up, car.heading), one);
+        last[i] ??= now.clone();
+        u.uInv.value[i].copy(now).invert();
+        u.uMove.value[i].multiplyMatrices(last[i], u.uInv.value[i]);
+        last[i].copy(now);
+      });
+      now.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+      if (first) { u.uPrev.value.copy(now); first = false; }
+      quad.material = blur;
+      renderer.setRenderTarget(own);
+      renderer.render(stage, flat);
+      quad.material = copy;
+      renderer.setRenderTarget(write);
+      renderer.render(stage, flat);
+      u.uPrev.value.copy(now);
+    },
+    reset() { first = true; last.length = 0; },
+  };
+}
+
+// Color grade, all in linear light, converted to sRGB once at the end.
+function createGrade() {
+  const v = 'varying vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}';
+  const u = { tColor: { value: null }, tGlow: { value: null }, uExposure: { value: 1 }, uFrame: { value: 0 } };
+  const bright = new THREE.ShaderMaterial({ uniforms: u, vertexShader: v, depthTest: false, fragmentShader: `
+uniform sampler2D tColor;uniform float uExposure;varying vec2 vUv;
+void main(){vec3 c=texture2D(tColor,vUv).rgb*uExposure;float m=max(c.r,max(c.g,c.b));
+gl_FragColor=vec4(c*min(max(m-1.1,0.),4.)/max(m,.001),1.);}` });
+  const film = new THREE.ShaderMaterial({ uniforms: u, vertexShader: v, depthTest: false, fragmentShader: `
+uniform sampler2D tColor,tGlow;uniform float uExposure,uFrame;varying vec2 vUv;
+void main(){
+  vec2 d=vUv-.5;float r2=dot(d,d);vec2 shift=d*r2*.006;
+  vec3 c=vec3(texture2D(tColor,vUv+shift).r,texture2D(tColor,vUv).g,texture2D(tColor,vUv-shift).b)*uExposure;
+  c+=(textureLod(tGlow,vUv,1.).rgb+textureLod(tGlow,vUv,2.5).rgb+textureLod(tGlow,vUv,4.).rgb)*.07;
+  c*=.72;c=clamp(c*(2.51*c+.03)/(c*(2.43*c+.59)+.14),0.,1.);
+  float l=dot(c,vec3(.2126,.7152,.0722));
+  c*=mix(vec3(.93,.98,1.09),vec3(1.),smoothstep(0.,.3,l));
+  c*=mix(vec3(1.),vec3(1.04,1.,.95),smoothstep(.35,.9,l));
+  c*=1.-.3*r2;
+  float n=fract(sin(dot(gl_FragCoord.xy+uFrame*17.31,vec2(12.9898,78.233)))*43758.5453);
+  c*=1.+(n-.5)*.07;
+  gl_FragColor=vec4(c,1.);
+  #include <colorspace_fragment>
+}` });
+  const glow = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false,
+    generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
+  u.tGlow.value = glow.texture;
+  const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2)), stage = new THREE.Scene(), flat = new THREE.OrthographicCamera();
+  quad.frustumCulled = false;
+  stage.add(quad);
+  return {
+    enabled: true, needsSwap: true, renderToScreen: false,
+    setSize(w, h) { glow.setSize(w >> 2, h >> 2); },
+    render(renderer, write, read) {
+      u.tColor.value = read.texture;
+      u.uExposure.value = renderer.toneMappingExposure;
+      u.uFrame.value = (u.uFrame.value + 1) % 997;
+      quad.material = bright;
+      renderer.setRenderTarget(glow);
+      renderer.render(stage, flat);
+      quad.material = film;
+      renderer.setRenderTarget(this.renderToScreen ? null : write);
+      renderer.render(stage, flat);
+    },
+  };
+}
+
+function startGame() {
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+  renderer.shadowMap.enabled = true;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  document.body.prepend(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0xb9c9d8);
+  scene.fog = new THREE.Fog(0xb9c9d8, 80, 420);
+  const camera = new THREE.PerspectiveCamera(65, 1, .5, 900);
+  scene.add(new THREE.HemisphereLight(0xdcecff, 0x8793a5, 1.6));
+  const sun = new THREE.DirectionalLight(0xffe2bd, 2);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(2048, 2048);
+  Object.assign(sun.shadow.camera, { left: -60, right: 60, top: 60, bottom: -60 });
+  scene.add(sun, sun.target);
+
+  const resize = () => {
+    renderer.setSize(innerWidth, innerHeight);
+    camera.aspect = innerWidth / innerHeight;
+    camera.updateProjectionMatrix();
+  };
+  addEventListener('resize', resize);
+  resize();
+
+  const track = buildTrack(scene);
+  const player = createCar(scene, 0xd9331f, track, SAMPLES - 6, 3);
+  const rival = createCar(scene, 0x1565c0, track, SAMPLES - 6, -3);
+  // Sky for reflections: white at the horizon, blue above.
+  const sky = new THREE.Scene();
+  sky.add(new THREE.Mesh(new THREE.SphereGeometry(10, 32, 16), new THREE.ShaderMaterial({ side: THREE.BackSide,
+    vertexShader: 'varying vec3 v;void main(){v=normalize(position);gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}',
+    fragmentShader: `varying vec3 v;void main(){
+      vec3 c=mix(vec3(1.7,1.8,1.9),vec3(.12,.32,.85),pow(clamp(v.y,0.,1.),.45));
+      c=mix(vec3(.45,.5,.56),c,smoothstep(-.15,.02,v.y));
+      c+=vec3(6.,5.,3.8)*pow(max(dot(v,normalize(vec3(.3,.35,.9))),0.),60.);
+      gl_FragColor=vec4(c,1.);}` })));
+  const environment = new THREE.PMREMGenerator(renderer).fromScene(sky).texture;
+  const hemisphere = scene.children.find(o => o.isHemisphereLight);
+  function setShine(on) {
+    ROUGH.value = on ? 1 : 0;
+    applyLight();
+    scene.traverse(o => {
+      const m = o.material;
+      if (!m || m.roughness === undefined) return;
+      m.userData.shine ??= { roughness: m.roughness, metalness: m.metalness, clearcoat: m.clearcoat };
+      const v = m.userData.shine;
+      m.roughness = on ? v.roughness : 1;
+      m.metalness = on ? v.metalness : 0;
+      if (v.clearcoat !== undefined) m.clearcoat = on ? v.clearcoat : 0;
+    });
+  }
+
+  // One composer for every pass after the 3D picture.
+  const composer = new FX.EffectComposer(renderer,
+    new THREE.WebGLRenderTarget(1, 1, { samples: 4, type: THREE.HalfFloatType, depthTexture: new THREE.DepthTexture(1, 1) }));
+  composer.renderTarget2.depthTexture = new THREE.DepthTexture(1, 1);
+  const gtao = new FX.GTAOPass(scene, camera, innerWidth, innerHeight);
+  gtao.normalMaterial.flatShading = true; // the ground has no stored normals
+  gtao.normalMaterial.side = THREE.DoubleSide;
+  gtao.updateGtaoMaterial({ radius: 1.5, thickness: 1, scale: 2.4, samples: 16 });
+  gtao.updatePdMaterial({ radius: 10, rings: 2, samples: 16 });
+  // Fade the occlusion away between 60 and 80 m.
+  gtao.gtaoMaterial.fragmentShader = gtao.gtaoMaterial.fragmentShader.replace(
+    'gl_FragColor = FRAGMENT_OUTPUT;', 'ao = mix(ao, 1., smoothstep(60., 80., -viewPos.z));\n gl_FragColor = FRAGMENT_OUTPUT;');
+  composer.addPass(new FX.RenderPass(scene, camera));
+  composer.addPass(gtao);
+  composer.addPass(new FX.OutputPass());
+  const fit = () => {
+    composer.setPixelRatio(renderer.getPixelRatio());
+    composer.setSize(innerWidth, innerHeight);
+  };
+  addEventListener('resize', fit);
+  fit();
+
+  // Evening sky (Poly Haven, CC0), its light, a low sun and haze.
+  const SKY = { on: true, ready: false };
+  const lamp = scene.children.find(o => o.isDirectionalLight);
+  const sunOffset = new THREE.Vector3(40, 60, 20);
+  const haze = { uHaze: { value: 0 }, uCool: { value: new THREE.Color() }, uWarm: { value: new THREE.Color() }, uSunDir: { value: new THREE.Vector3(0, 0, 1) } };
+  const oldSky = scene.background;
+  function applyLight() {
+    const sky = SKY.on && SKY.ready, shiny = ROUGH.value === 1;
+    scene.background = sky ? SKY.texture : oldSky;
+    scene.environment = sky ? SKY.environment : shiny ? environment : null;
+    scene.environmentIntensity = sky ? 1 : .45;
+    hemisphere.intensity = sky ? 0 : shiny ? 1 : 1.6;
+    lamp.color.set(sky ? 0xff8a3d : 0xffe2bd);
+    lamp.intensity = sky ? 18 / SKY.exposure : 2;
+    if (sky) sunOffset.copy(SKY.sun).multiplyScalar(220); else sunOffset.set(40, 60, 20).multiplyScalar(2);
+    // 75 m to each side; 28 m up and down is enough ground for a 10 degree sun.
+    const up = sky ? 28 : 75;
+    Object.assign(lamp.shadow.camera, { left: -75, right: 75, top: up, bottom: -up, near: 1, far: 500 });
+    lamp.shadow.camera.updateProjectionMatrix();
+    renderer.toneMapping = sky ? THREE.LinearToneMapping : THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = sky ? SKY.exposure : 1;
+    haze.uHaze.value = sky ? 1 : 0;
+  }
+  renderer.shadowMap.type = THREE.PCFShadowMap;
+  lamp.shadow.mapSize.set(4096, 4096);
+  lamp.shadow.radius = 2;
+  lamp.shadow.bias = -.00012;
+  lamp.shadow.normalBias = .05;
+  function addHaze(m) {
+    const before = m.onBeforeCompile, key = before.toString();
+    m.onBeforeCompile = (sh, r) => {
+      before.call(m, sh, r);
+      Object.assign(sh.uniforms, haze);
+      sh.vertexShader = 'varying vec3 vHz;\n' + sh.vertexShader.replace('#include <fog_vertex>', '#include <fog_vertex>\nvHz=mvPosition.xyz;');
+      sh.fragmentShader = 'varying vec3 vHz;uniform float uHaze;uniform vec3 uCool,uWarm,uSunDir;\n' +
+        sh.fragmentShader.replace('#include <fog_fragment>', `vec3 plain=gl_FragColor.rgb;
+#include <fog_fragment>
+if(uHaze>.5){vec3 w=normalize((vec4(vHz,0.)*viewMatrix).xyz);
+float toSun=pow(max(dot(normalize(w.xz),normalize(uSunDir.xz)),0.),4.);
+gl_FragColor.rgb=mix(plain,mix(uCool,uWarm,toSun),.92*(1.-exp(-max(length(vHz)-25.,0.)/170.)));}`);
+    };
+    m.customProgramCacheKey = () => key;
+    m.needsUpdate = true;
+  }
+  const materials = new Set();
+  scene.traverse(o => o.material && materials.add(o.material));
+  materials.forEach(addHaze);
+
+  function useSky(data) {
+    const { width: w, height: h, data: px } = data.image;
+    const get = THREE.DataUtils.fromHalfFloat;
+    const lum = k => .2126 * get(px[k]) + .7152 * get(px[k + 1]) + .0722 * get(px[k + 2]);
+    let best = 0, sunX = 0, total = 0, weight = 0;
+    for (let y = 0; y < h / 2; y++) for (let x = 0; x < w; x++) {
+      const l = lum((y * w + x) * 4), lat = (.5 - (y + .5) / h) * Math.PI;
+      if (l > best) { best = l; sunX = x; }
+      const q = Math.sin(lat) * Math.cos(lat);
+      total += Math.min(l, 20) * q;
+      weight += q;
+    }
+    // Turn the picture so the sun is 15 degrees right of the road ahead.
+    const heading = player.heading - 15 * Math.PI / 180;
+    const sx = Math.sin(heading), sz = Math.cos(heading);
+    const shift = Math.round((Math.atan2(sz, sx) / (2 * Math.PI) + .5) * w - sunX + w) % w;
+    const source = px.slice();
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const from = (y * w + x) * 4, to = (y * w + (x + shift) % w) * 4;
+      px.set(source.subarray(from, from + 4), to);
+    }
+    data.mapping = THREE.EquirectangularReflectionMapping;
+    data.needsUpdate = true;
+    // Haze colours: the sky just above the horizon, away from the sun and beside it.
+    const row = Math.round(h * (.5 - 4 / 180));
+    const average = (turn, colour) => {
+      const mid = Math.round((sunX + shift + turn * w) % w), sum = [0, 0, 0];
+      for (let o = -40; o <= 40; o++) {
+        const k = (row * w + (mid + o + w) % w) * 4;
+        for (let c = 0; c < 3; c++) sum[c] += Math.min(get(px[k + c]), 3) / 81;
+      }
+      colour.setRGB(...sum);
+    };
+    average(.5, haze.uCool.value);
+    average(.06, haze.uWarm.value);
+    const up = 10 * Math.PI / 180;
+    SKY.sun = new THREE.Vector3(sx * Math.cos(up), Math.sin(up), sz * Math.cos(up));
+    haze.uSunDir.value.copy(SKY.sun);
+    // Exposure that puts snow in the shade at a middle blue-grey.
+    SKY.exposure = .24 / (.8 * total / weight);
+    SKY.texture = data;
+    SKY.environment = new THREE.PMREMGenerator(renderer).fromEquirectangular(data).texture;
+    SKY.ready = true;
+    applyLight();
+  }
+
+  const spray = createSpray(scene, { uSun: SSS.uSun, uSunCol: SSS.uSunCol, uScale: SSS.uScale }, track.snow.len / SAMPLES);
+  // The occlusion pass must not see the flakes.
+  const occlude = gtao.render.bind(gtao);
+  gtao.render = (...args) => {
+    const seen = spray.mesh.visible;
+    spray.mesh.visible = false;
+    occlude(...args);
+    spray.mesh.visible = seen;
+  };
+
+  const beams = createBeams(camera, lamp, track.points);
+  composer.insertPass(beams, 1);
+  fit();
+  const spots = [0, 1].map(() => {
+    const spot = new THREE.SpotLight(0xfff0d0, 0, 45, .36, .85, 1.4);
+    scene.add(spot, spot.target);
+    return spot;
+  });
+
+  const motion = createMotion(camera, [player, rival]);
+  composer.insertPass(motion.depth, 1);
+  composer.insertPass(motion, composer.passes.length - 1);
+  fit();
+  let blurOn = true;
+
+  // The grade takes the place of the plain output pass while it is on.
+  const output = composer.passes[composer.passes.length - 1], grade = createGrade();
+  composer.addPass(grade);
+  fit();
+
+  // Switches, one line per step. Number keys or the checkboxes toggle them.
+  const WORDS = [
+    { name: 'Procedural noise', on: true, set(on) { track.setNoise(on); } },
+    { name: 'Normal maps', on: true, set(on) { MAPS.value = on ? 1 : 0; } },
+    { name: 'Roughness map', on: true, set(on) { setShine(on); } },
+    { name: 'Ambient occlusion', on: true, set(on) { gtao.enabled = on; AO.value = on ? 1 : 0; } },
+    { name: 'HDRI sky', on: true, set(on) { SKY.on = on; applyLight(); } },
+    { name: 'Soft shadows', on: true, set(on) { lamp.castShadow = on; } },
+    { name: 'Planar reflection', on: true, set(on) { MIRROR.value = on ? 1 : 0; } },
+    { name: 'Subsurface scattering', on: true, set(on) { SSS.uSSS.value = on ? 1 : 0; } },
+    { name: 'Particles', on: true, set(on) { spray.mesh.visible = on; } },
+    { name: 'Volumetric light', on: true, set(on) { beams.enabled = on; spots.forEach(s => s.visible = on); } },
+    { name: 'Motion blur', on: true, set(on) { blurOn = motion.enabled = motion.depth.enabled = on; motion.reset(); } },
+    { name: 'Color grade', on: true, set(on) { grade.enabled = on; output.enabled = !on; } },
+  ];
+  const panel = document.getElementById('words');
+  WORDS.forEach((w, i) => {
+    const label = document.createElement('label'), box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = w.on;
+    box.onchange = () => { w.on = box.checked; w.set(w.on); box.blur(); };
+    label.append(box, ` ${i + 1}. ${w.name}`);
+    panel.append(label);
+    w.box = box;
+    w.set(w.on);
+  });
+  addEventListener('keydown', e => { const w = WORDS[e.key === '0' ? 9 : e.key === '-' ? 10 : e.key === '=' ? 11 : e.key - 1]; if (w && !e.repeat) w.box.click(); });
+  new FX.HDRLoader().load('https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/belfast_sunset_puresky_2k.hdr', useSky,
+    undefined, () => { WORDS[4].box.parentNode.append(' (sky did not load)'); });
+  const keys = {};
+  addEventListener('keydown', e => {
+    keys[e.code] = true;
+    if (e.code === 'KeyR') location.reload();
+  });
+  addEventListener('keyup', e => keys[e.code] = false);
+  addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+
+  const $ = id => document.getElementById(id);
+  const clock = t => `${Math.floor(t / 60)}:${(t % 60).toFixed(2).padStart(5, '0')}`;
+  let countdown = 3, time = 0, winner = null, last = performance.now();
+
+  function driveRival(dt) {
+    const look = 8 + Math.floor(Math.max(rival.speed, 0) / 4);
+    const target = track.points[(rival.index + look) % SAMPLES];
+    let error = Math.atan2(target.x - rival.pos.x, target.z - rival.pos.z) - rival.heading;
+    error = Math.atan2(Math.sin(error), Math.cos(error));
+    const bend = track.dirs[rival.index].angleTo(track.dirs[(rival.index + 30) % SAMPLES]);
+    const wanted = Math.max(19, 37 - bend * 17);
+    const throttle = rival.speed < wanted ? 1 : rival.speed > wanted + 3 ? -1 : 0;
+    driveCar(rival, throttle, Math.max(-1, Math.min(1, error * 3)), dt, track);
+  }
+
+  function update(dt) {
+    if (countdown > 0) { countdown -= dt; return; }
+    time += dt;
+    const done = player.finish !== null;
+    driveCar(player, done ? 0 : (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0),
+      (keys.KeyA ? 1 : 0) - (keys.KeyD ? 1 : 0), dt, track);
+    driveRival(dt);
+
+    const gap = player.pos.clone().sub(rival.pos);
+    const dist = gap.length();
+    if (dist < 2.8 && dist > 0) {
+      gap.multiplyScalar((2.8 - dist) / dist / 2);
+      player.pos.add(gap);
+      rival.pos.sub(gap);
+      player.speed *= .99;
+    }
+    for (const car of [player, rival]) {
+      followTrack(car, dt, track);
+      spray.emit(car, dt, time);
+      if (car.finish === null && car.progress >= LAPS * SAMPLES) {
+        car.finish = time;
+        winner ??= car;
+      }
+    }
+  }
+
+  function draw() {
+    const forward = new THREE.Vector3(Math.sin(player.heading), 0, Math.cos(player.heading));
+    const fast = blurOn && Math.abs(player.speed) * 3.6 > 110;
+    camera.fov += ((blurOn ? (fast ? 55 : 50) : 65) - camera.fov) * .08;
+    camera.updateProjectionMatrix();
+    const want = player.pos.clone().addScaledVector(forward, fast ? -11.5 : -10).setY(4.8 + player.mesh.position.y);
+    for (const car of [player, rival]) {
+      const l = track.snow.locate(car.pos.x, car.pos.z, Math.round(car.index / SAMPLES * track.snow.len / track.snow.step));
+      car.mesh.position.y = Math.max(LAKE.y, WORDS[0].on ? track.snow.ground(l.d, l.s) : bed(car.pos.x, car.pos.z));
+    }
+    track.snow.lod(player.pos);
+    camera.position.lerp(want, camera.position.lengthSq() ? .12 : 1);
+    camera.lookAt(player.pos.clone().addScaledVector(forward, 7).setY(1 + player.mesh.position.y));
+    sun.position.copy(player.pos).add(sunOffset);
+    sun.target.position.copy(player.pos);
+
+    const lap = Math.max(1, Math.min(LAPS, Math.floor(player.progress / SAMPLES) + 1));
+    $('lap').textContent = `Lap ${lap} / ${LAPS}`;
+    $('time').textContent = clock(player.finish ?? time);
+    const ahead = winner ? winner === player : player.progress >= rival.progress;
+    $('pos').textContent = ahead ? '1st of 2' : '2nd of 2';
+    $('speed').textContent = `${Math.round(Math.abs(player.speed) * 3.6)} km/h`;
+    $('msg').textContent = countdown > 0 ? Math.ceil(countdown)
+      : winner ? `${winner === player ? 'You win!' : 'Rival wins'}\n${player.finish === null ? 'Finish your laps, or press R' : 'Press R to race again'}`
+      : time < 1 ? 'Go!' : '';
+    [player, rival].forEach((c, i) => Object.assign(CARS.value[i], { x: c.pos.x, y: c.pos.z, z: c.heading }));
+    SSS.uSun.value.copy(sunOffset).normalize();
+    SSS.uSunCol.value.copy(lamp.color);
+    SSS.uScale.value = 1 / renderer.toneMappingExposure;
+    spray.draw(time, camera);
+    beams.aim([player, rival]);
+    spots.forEach((spot, i) => {
+      spot.position.copy(beams.uniforms.uLight.value[i]);
+      spot.target.position.copy(spot.position).addScaledVector(beams.uniforms.uDir.value[i], 12);
+      spot.intensity = 45 * SSS.uScale.value;
+    });
+    track.ice(renderer, camera);
+    composer.render();
+  }
+
+  // Exposed for testing from the browser console.
+  window.race = { player, rival, update, draw, state: () => ({ time, winner }) };
+
+  renderer.setAnimationLoop(now => {
+    update(Math.max(0, Math.min((now - last) / 1000, .05)));
+    last = now;
+    draw();
+  });
+}
+</script>
+<script type="importmap">{"imports":{
+"three":"https://cdn.jsdelivr.net/npm/three@0.185.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.185.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+window.THREE = THREE;
+window.FX = { HDRLoader, EffectComposer, RenderPass, GTAOPass, OutputPass };
+startGame();
+</script>
+</body>
+</html>
